@@ -7,6 +7,10 @@
 # LAYOUT=committed  folders as found in the committed files: repository at the /Users/<name>/.../wallet path
 #                   read from the committed libactionproof.so, HOME=/Users/<name>, NDK at the recipe's default.
 # LAYOUT=runner     the runner's own HOME and folders. Everything else is the same.
+# LOCK=tag          the tag's Cargo.lock, as the recipe finds it.
+# LOCK=older        older dependency versions than the tag's Cargo.lock, see lock_older(): the first Mac run and
+#                   a test on Linux showed that the committed files were built before the lock file reached the
+#                   tag's state. The library source stays the tag's.
 # Both: Rust toolchain with the rust-src component (the committed files hold .../lib/rustlib/src/rust/library
 #   paths), libactionproof.so built with Cargo's folder at <repo>/.hermit/rust and libbdk.so with
 #   <repo>/app/.hermit/rust, as the committed files show (see build()).
@@ -16,6 +20,9 @@ TAG="${TAG:-app/2026.19.0}"
 LAYOUT="${LAYOUT:-committed}"
 WORK="${WORK:-$PWD/work}"
 OUT="${OUT:-$PWD/out}"
+LOCK="${LOCK:-tag}"
+OLD_COMMIT="${OLD_COMMIT:-9ffe62e8361f0a0270b9bf486c0dfc7814324a6a}"   # "Publish source 2026-11-02", the dump before the libraries changed
+OLD_FROM="${OLD_FROM:-}"   # dry run only: a folder with that commit's Cargo.toml and Cargo.lock files
 SRC_FROM="${SRC_FROM:-}"   # dry run only: an existing checkout (with the Git LFS files) to copy instead of cloning
 REPO_URL="https://github.com/proto-at-block/bitkey.git"
 CRATES="action-proof-ffi:libactionproof.so:root bdk-ffi:libbdk.so:app"   # crate:library:Cargo folder
@@ -28,6 +35,7 @@ say() { echo "[$(date -u +%H:%M:%S)] $*"; }
 die() { echo "[FAIL] $*" >&2; exit 1; }
 
 case "$LAYOUT" in committed|runner) ;; *) die "LAYOUT must be committed or runner" ;; esac
+case "$LOCK" in tag|older) ;; *) die "LOCK must be tag or older" ;; esac
 mkdir -p "$WORK" "$OUT/logs" "$OUT/committed" "$OUT/rebuilt" || die "cannot create $WORK or $OUT"
 WORK="$(cd "$WORK" && pwd)"; OUT="$(cd "$OUT" && pwd)"
 
@@ -125,6 +133,40 @@ fresh() { # crate lib: all 4 Android files written since the stamp
   local a
   for a in $ABIS; do [ "$REPO/app/rust/$1/libs/android/$a/$2" -nt "$WORK/stamp-$1" ] || return 1; done
 }
+# lock_older CRATE: called before the recipe when LOCK=older. Writes what changed to $OUT/lock-CRATE.diff.
+#   action-proof-ffi: every Cargo.toml and Cargo.lock under app/rust and core as in OLD_COMMIT (the manifests of
+#     action-proof and action-proof-ffi are the same in both commits). Uses git only, so Hermit's state stays
+#     as on a first use.
+#   bdk-ffi: the tag's files again, then rustix 1.1.3 and bitflags 2.6.0, the versions of OLD_COMMIT's lock file.
+#     The tag's rustix 1.1.6 does not allow bitflags 2.6.0, and bitflags is a dependency of rusqlite.
+lock_older() {
+  local c="$1" f
+  if [ "$c" = action-proof-ffi ]; then
+    if [ -n "$OLD_FROM" ]; then
+      ( cd "$OLD_FROM" && find app/rust core -type f \( -name Cargo.toml -o -name Cargo.lock \) | sort ) > "$WORK/old.list"
+    else
+      git -C "$REPO" fetch --quiet --depth 1 origin "$OLD_COMMIT" > "$OUT/logs/lock-fetch.log" 2>&1 || die "cannot fetch $OLD_COMMIT (see logs/lock-fetch.log)"
+      git -C "$REPO" ls-tree -r --name-only "$OLD_COMMIT" -- app/rust core | grep -E '(^|/)Cargo\.(toml|lock)$' \
+        | grep -v '^app/rust/bdk-ffi/Cargo\.lock$' > "$WORK/old.list"
+    fi
+    [ "$(wc -l < "$WORK/old.list" | tr -d ' ')" -ge 20 ] || die "too few manifest files found for $OLD_COMMIT"
+    while IFS= read -r f; do
+      [ -f "$REPO/$f" ] || die "$f is not in the tag"
+      mkdir -p "$WORK/tag-manifests/$(dirname "$f")" && cp "$REPO/$f" "$WORK/tag-manifests/$f" || die "cannot save the tag's $f"
+      if [ -n "$OLD_FROM" ]; then cp "$OLD_FROM/$f" "$REPO/$f"; else git -C "$REPO" show "$OLD_COMMIT:$f" > "$REPO/$f"; fi || die "cannot write the older $f"
+    done < "$WORK/old.list"
+    say "Lock file and manifests of ${OLD_COMMIT:0:9} in place ($(wc -l < "$WORK/old.list" | tr -d ' ') files)"
+  else
+    [ -s "$WORK/old.list" ] || die "lock_older: action-proof-ffi must come first"
+    while IFS= read -r f; do cp "$WORK/tag-manifests/$f" "$REPO/$f" || die "cannot restore the tag's $f"; done < "$WORK/old.list"
+    ( cd "$REPO" && . bin/activate-hermit && cd app/rust \
+        && cargo update -p rustix@1.1.6 --precise 1.1.3 && cargo update -p bitflags@2.9.4 --precise 2.6.0 ) > "$OUT/logs/lock-$c.log" 2>&1 \
+      || { tail -n 15 "$OUT/logs/lock-$c.log"; die "cargo update failed (see logs/lock-$c.log)"; }
+    say "Tag's lock file with rustix 1.1.3 and bitflags 2.6.0 in place"
+  fi
+  diff "$WORK/tag-manifests/app/rust/Cargo.lock" "$REPO/app/rust/Cargo.lock" > "$OUT/lock-$c.diff"
+  [ -s "$OUT/lock-$c.diff" ] || die "the lock file did not change for $c"
+}
 # build CRATE LIB FOLDER
 # Which folder Cargo uses is decided by Hermit, not by the recipe. app/bin is a link to ../bin, and the recipe
 # activates the environment "app". While Hermit's Rust package is not unpacked yet, `cargo` is Hermit's stub,
@@ -138,6 +180,7 @@ build() {
     ( cd "$REPO" && . bin/activate-hermit && cd app/rust && cargo --version ) > "$OUT/logs/prime-$c.log" 2>&1 \
       || say "note: priming Hermit's Rust package returned an error (see logs/prime-$c.log)"
   fi
+  [ "$LOCK" != older ] || lock_older "$c"
   touch "$WORK/stamp-$c"; sleep 1; t0="$(date +%s)"
   say "just vendor-libs in app/rust/$c (Cargo folder wanted: $folder)"
   ( cd "$REPO" && . bin/activate-hermit && cd "app/rust/$c" && just vendor-libs ) > "$OUT/logs/vendor-$c.log" 2>&1; rc=$?
@@ -169,6 +212,7 @@ done
 
 # ---- 6. what ran ----
 {
+  echo "lock: $LOCK$([ "$LOCK" != older ] || echo " (action-proof-ffi: manifests and lock file of $OLD_COMMIT; bdk-ffi: tag's lock file with rustix 1.1.3 and bitflags 2.6.0)")"
   echo "layout: $LAYOUT; tag: $TAG; commit: $(cat "$OUT/commit.txt" 2>/dev/null || echo 'copied checkout')"
   echo "runner image: ${ImageOS:-not set} ${ImageVersion:-not set}; runner: ${RUNNER_NAME:-not set} ${RUNNER_ARCH:-}"
   echo "build seconds, both crates: $(( $(date +%s) - T0 ))"
@@ -197,6 +241,6 @@ for d, _, fs in os.walk(out):
 EOF
 fi
 cat "$OUT/results.md"
-[ -z "${GITHUB_STEP_SUMMARY:-}" ] || { echo "## $LAYOUT layout"; cat "$OUT/results.md"; echo; echo '```'; cat "$OUT/env.txt"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+[ -z "${GITHUB_STEP_SUMMARY:-}" ] || { echo "## $LAYOUT layout, lock: $LOCK"; cat "$OUT/results.md"; echo; echo '```'; cat "$OUT/env.txt"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
 say "Done"
 exit 0

@@ -18,22 +18,22 @@ permissions:
 
 jobs:
   rebuild:
-    name: ${{ matrix.layout }} layout, run ${{ matrix.run }}
+    name: ${{ matrix.layout }} layout, ${{ matrix.lock }} lock, run ${{ matrix.run }}
     runs-on: ${{ inputs.runner }}
     timeout-minutes: 240
     strategy:
       fail-fast: false
       matrix:
         include:
-          - { layout: committed, run: 1 }
-          - { layout: committed, run: 2 }
-          - { layout: runner, run: 1 }
+          - { layout: committed, lock: older, run: 1 }
+          - { layout: committed, lock: older, run: 2 }
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Rebuild and compare
         env:
           TAG: ${{ inputs.tag }}
           LAYOUT: ${{ matrix.layout }}
+          LOCK: ${{ matrix.lock }}
           WORK: ${{ runner.temp }}/bitkey-work
           OUT: ${{ github.workspace }}/out
         run: bash rebuild.sh
@@ -41,7 +41,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: bitkey-mac-${{ matrix.layout }}-${{ matrix.run }}
+          name: bitkey-mac-${{ matrix.layout }}-${{ matrix.lock }}-${{ matrix.run }}
           path: |
             out/
             !out/committed/
@@ -63,11 +63,8 @@ jobs:
             echo "## Rebuilt sha256 per run"
             for d in bitkey-mac-*; do echo; echo "**$d**"; echo '```'; cat "$d/rebuilt.sha256" 2>/dev/null || echo "no result"; echo '```'; done
             echo
-            a=bitkey-mac-committed-1/rebuilt.sha256; b=bitkey-mac-committed-2/rebuilt.sha256; c=bitkey-mac-runner-1/rebuilt.sha256
+            a=bitkey-mac-committed-older-1/rebuilt.sha256; b=bitkey-mac-committed-older-2/rebuilt.sha256
             if [ -s "$a" ] && [ -s "$b" ]; then
               if cmp -s "$a" "$b"; then echo "committed layout, run 1 and run 2: all 8 hashes equal"; else echo "committed layout, run 1 and run 2: hashes DIFFER"; echo '```'; diff "$a" "$b" || true; echo '```'; fi
             else echo "committed layout: fewer than two results"; fi
-            if [ -s "$a" ] && [ -s "$c" ]; then
-              if cmp -s "$a" "$c"; then echo "committed layout and runner layout: all 8 hashes equal"; else echo "committed layout and runner layout: hashes differ in:"; echo '```'; diff "$a" "$c" | grep '^[<>]' | awk '{print $1, $3}' || true; echo '```'; fi
-            fi
           } | tee -a "$GITHUB_STEP_SUMMARY"
